@@ -1,0 +1,8 @@
+av>=14
+opencv-python
+sounddevice
+winrt-runtime
+winrt-Windows.Data.Xml.Dom
+winrt-Windows.Foundation
+winrt-Windows.Foundation.Collections
+winrt-Windows.UI.Notifications

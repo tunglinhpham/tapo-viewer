@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Never commit camera logins, logs, recordings or pictures
+cameras.json
+*.log
+*.log.*
+*.mp4
+*.jpg
+alerts/
+.env
