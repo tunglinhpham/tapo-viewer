@@ -1,8 +1,8 @@
 av>=14,<20
 Pillow>=10,<14
 sounddevice>=0.4,<1
-winrt-runtime>=2,<5
-winrt-Windows.Data.Xml.Dom>=2,<5
-winrt-Windows.Foundation>=2,<5
-winrt-Windows.Foundation.Collections>=2,<5
-winrt-Windows.UI.Notifications>=2,<5
+winrt-runtime>=4,<5
+winrt-Windows.Data.Xml.Dom>=4!10.0,<4!11
+winrt-Windows.Foundation>=4!10.0,<4!11
+winrt-Windows.Foundation.Collections>=4!10.0,<4!11
+winrt-Windows.UI.Notifications>=4!10.0,<4!11

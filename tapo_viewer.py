@@ -63,7 +63,8 @@ AUDIO_RATE = 16000  # live playback and recording sample rate (mono)
 LOG_FILE = DATA_DIR / "tapo_viewer.log"
 log = logging.getLogger("tapo_viewer")
 
-_CRED_URL_RE = re.compile(r"((?:rtsps?|https?)://)[^/\s'\"<>]+@", re.IGNORECASE)
+# Up to the last "@" of the word: hiding too much is fine, leaking part of a password isn't.
+_CRED_URL_RE = re.compile(r"((?:rtsps?|https?)://)\S*@", re.IGNORECASE)
 _NON_WIN_WARNED = False
 
 
@@ -376,7 +377,7 @@ class Recorder:
         # playable up to the last keyframe even if power fails or the app crashes.
         self.out = av.open(
             str(path), "w", format="mp4",
-            options={"movflags": "frag_keyframe+empty_moov+default_base_moof"},
+            options={"movflags": "frag_keyframe+empty_moov+default_base_moof", "flush_packets": "1"},
         )
         self.vout = self.out.add_stream_from_template(in_video)
         self.aout = None
@@ -512,7 +513,10 @@ class StreamWorker(threading.Thread):
         self.audio_on = False      # set by the UI
         self.want_record = False   # set by the UI
         self.visible = True        # False when minimized or another tile is focused
-        self.want_alerts = False   # True when motion alerts need fresh snapshots
+        self._pending = []         # packets not decoded yet while hidden (worker thread only)
+        self._frame_wanted = threading.Event()
+        self._frame_ready = threading.Condition()
+        self._frames_served = 0
         self.recorder: Recorder | None = None
         self.rec_started = 0.0     # time.monotonic() when current recording began
         self.last_error = ""
@@ -563,6 +567,46 @@ class StreamWorker(threading.Thread):
         except av.error.InvalidDataError:
             return []
 
+    # ---- saving CPU while hidden ----
+    # Video frames build on each other, so skipping some would damage the following ones
+    # until the next keyframe (2 s on a C230). Instead, the packets since the last keyframe
+    # are kept and decoded only when a picture is needed: an alert, a snapshot, or the
+    # camera being shown again. That picture is then current and undamaged.
+    MAX_PENDING = 300
+
+    def _hold(self, pkt):
+        if pkt.size == 0:
+            return
+        if pkt.is_keyframe:
+            self._pending.clear()
+        copy = av.Packet(bytes(pkt))  # the recorder modifies the original
+        copy.pts, copy.dts, copy.time_base = pkt.pts, pkt.dts, pkt.time_base
+        copy.is_keyframe = pkt.is_keyframe
+        self._pending.append(copy)
+
+    def _catch_up(self, codec):
+        """Decode the held packets and publish only the newest picture."""
+        pending, self._pending = self._pending, []
+        newest = None
+        for pkt in pending:
+            try:
+                for newest in codec.decode(pkt):
+                    pass
+            except av.error.InvalidDataError:
+                pass
+        if newest is not None:
+            with self._lock:
+                self._frame = newest
+
+    def fresh_frame(self, timeout=3.0):
+        """The current picture, even while hidden. Waits, so don't call it from the UI thread."""
+        if not self.visible and self.status == "Live":
+            with self._frame_ready:
+                served = self._frames_served
+                self._frame_wanted.set()
+                self._frame_ready.wait_for(lambda: self._frames_served != served, timeout)
+        return self.latest()
+
     def run(self):
         backoff = 2
         while not self._halt.is_set():
@@ -585,8 +629,8 @@ class StreamWorker(threading.Thread):
                 a = container.streams.audio[0] if container.streams.audio else None
                 self.has_audio = a is not None
                 play_resampler = None
-                current_skip = "DEFAULT"
-                need_keyframe = False
+                self._pending = []
+                hidden = False
                 backoff = 2
                 self.status = "Live"
                 frames, t0 = 0, time.monotonic()
@@ -600,33 +644,27 @@ class StreamWorker(threading.Thread):
 
                     if pkt.stream is v:
                         if self.visible:
-                            if current_skip != "DEFAULT":
-                                v.codec_context.skip_frame = "DEFAULT"
-                                current_skip = "DEFAULT"
-                            if need_keyframe:
-                                if pkt.is_keyframe:
-                                    need_keyframe = False
-                                else:
-                                    if rec:
-                                        self._record_safely(rec.video_packet, pkt, arrival)
-                                    continue
+                            if hidden:
+                                hidden = False
+                                self._catch_up(v.codec_context)
+                                frames, t0 = 0, arrival
                             for fr in self._decode(pkt):
                                 with self._lock:
                                     self._frame = fr
                                 frames += 1
                             if (dt := arrival - t0) >= 1.0:
                                 self.fps, frames, t0 = frames / dt, 0, arrival
-                        elif self.want_alerts:
-                            if current_skip != "NONKEY":
-                                v.codec_context.skip_frame = "NONKEY"
-                                current_skip = "NONKEY"
-                            if pkt.is_keyframe:
-                                for fr in self._decode(pkt):
-                                    with self._lock:
-                                        self._frame = fr
                         else:
-                            need_keyframe = True
+                            hidden = True
                             self.fps = 0.0
+                            self._hold(pkt)
+                            if self._frame_wanted.is_set() or len(self._pending) >= self.MAX_PENDING:
+                                self._catch_up(v.codec_context)
+                        if self._frame_wanted.is_set():
+                            self._frame_wanted.clear()
+                            with self._frame_ready:
+                                self._frames_served += 1
+                                self._frame_ready.notify_all()
                         if rec:
                             self._record_safely(rec.video_packet, pkt, arrival)
                     else:
@@ -736,7 +774,6 @@ class CameraTile(tk.Frame):
         if self.alerting:
             self.listener.stop()
             self.listener = None
-            self.worker.want_alerts = False
         elif not self._start_alerts():
             return
         self.cam["alerts"] = self.alerting  # remembered for the next start
@@ -746,7 +783,6 @@ class CameraTile(tk.Frame):
     def _start_alerts(self) -> bool:
         if not self.app.ensure_notifier():
             return False
-        self.worker.want_alerts = True
         self.listener = MotionListener(self.cam, self._on_motion, self._on_alert_health)
         self.listener.start()
         return True
@@ -754,7 +790,7 @@ class CameraTile(tk.Frame):
     def _on_motion(self):  # listener thread
         name, image = self.cam["name"], None
         try:
-            frame = self.worker.latest() if self.worker.status == "Live" else None
+            frame = self.worker.fresh_frame() if self.worker.status == "Live" else None
             if frame is not None:
                 tw = 728
                 th = max(2, round(frame.height * tw / frame.width)) & ~1
@@ -867,15 +903,15 @@ class CameraTile(tk.Frame):
         self._last_size = (w, h)
 
     def snapshot(self, quiet: bool = False):
-        frame = self.worker.latest()
-        if frame is None:
+        worker, cam_name = self.worker, self.cam["name"]
+        if worker.latest() is None:
             if not quiet:
                 messagebox.showinfo(APP_NAME, "No frame available yet.")
             return
-        cam_name = self.cam["name"]
 
         def _save():
             try:
+                frame = worker.fresh_frame()
                 SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
                 stem = f"{safe_name(cam_name)}_{datetime.now():%Y%m%d_%H%M%S}"
                 path = _unique_path(SNAPSHOT_DIR, stem, "jpg")
@@ -972,8 +1008,12 @@ class CameraDialog(tk.Toplevel):
             if any(ch in d["custom_url"] for ch in "\r\n\x00"):
                 messagebox.showerror(APP_NAME, "Custom URL contains invalid characters.", parent=self)
                 return None
-            u = urlparse(d["custom_url"])
-            if u.scheme.lower() not in ("rtsp", "rtsps") or not u.hostname:
+            try:
+                u = urlparse(d["custom_url"])
+                valid = u.scheme.lower() in ("rtsp", "rtsps") and bool(u.hostname)
+            except ValueError:  # e.g. an unfinished IPv6 address
+                valid = False
+            if not valid:
                 messagebox.showerror(APP_NAME, "Custom URL must start with rtsp:// or rtsps:// and include a host.",
                                      parent=self)
                 return None
@@ -1233,8 +1273,13 @@ class TapoViewerApp(tk.Tk):
         for t in self.tiles:  # only one camera audible at a time
             t.worker.audio_on = False
         self.audio_player.clear()
-        tile.worker.audio_on = turn_on
-        self.audio_player.set_active(turn_on)
+        try:
+            self.audio_player.set_active(turn_on)
+            tile.worker.audio_on = turn_on
+        except Exception as e:  # e.g. the headphones were unplugged
+            self.audio_player.close()
+            self.audio_player = None  # opened again on the next click
+            messagebox.showerror(APP_NAME, f"Could not open the speaker/headphones:\n{e}")
         for t in self.tiles:
             t.update_buttons()
 

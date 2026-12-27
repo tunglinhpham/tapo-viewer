@@ -16,6 +16,7 @@ import hashlib
 import http.client
 import logging
 import os
+import select
 import socket
 import sys
 import threading
@@ -100,24 +101,21 @@ class OnvifEvents:
             raise OnvifError("invalid ONVIF port")
         self.clock = timedelta(0)  # camera clock minus PC clock
         self.sub = None
-        self._sock_lock = threading.Lock()
-        self._sock: socket.socket | None = None
+        self._aborted = threading.Event()
 
     def abort(self):
-        """Interrupt any in-flight blocking socket operation immediately."""
-        with self._sock_lock:
-            sock = self._sock
-        if sock is not None:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-            try:
-                sock.close()
-            except OSError:
-                pass
+        """Give up waiting for the camera (closing the socket doesn't wake a wait on Windows)."""
+        self._aborted.set()
 
-    def _call(self, port, path, body, action, auth=True, timeout=8):
+    def _wait_reply(self, sock, timeout, abortable):
+        deadline = time.monotonic() + timeout
+        while not select.select([sock], [], [], 0.2)[0]:
+            if abortable and self._aborted.is_set():
+                raise OnvifError("stopped")
+            if time.monotonic() >= deadline:
+                raise TimeoutError("timed out")
+
+    def _call(self, port, path, body, action, auth=True, timeout=8, abortable=True):
         if not isinstance(port, int) or not 1 <= port <= 65535:
             raise OnvifError("invalid ONVIF port")
         if not path or not path.startswith("/"):
@@ -146,18 +144,12 @@ class OnvifEvents:
                    f'Content-Type: application/soap+xml; charset=utf-8; action="{action}"\r\n'
                    f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode() + data
         with socket.create_connection((self.host, port), timeout) as c:
-            with self._sock_lock:
-                self._sock = c
-            try:
-                c.sendall(request)
-                reply = http.client.HTTPResponse(c, method="POST")
-                reply.begin()
-                status = reply.status
-                text = reply.read(self.MAX_RESPONSE_BYTES + 1)
-            finally:
-                with self._sock_lock:
-                    if self._sock is c:
-                        self._sock = None
+            c.sendall(request)
+            self._wait_reply(c, timeout, abortable)
+            reply = http.client.HTTPResponse(c, method="POST")
+            reply.begin()
+            status = reply.status
+            text = reply.read(self.MAX_RESPONSE_BYTES + 1)
         if len(text) > self.MAX_RESPONSE_BYTES:
             raise OnvifError("ONVIF response exceeded maximum size")
         try:
@@ -240,7 +232,8 @@ class OnvifEvents:
     def unsubscribe(self):
         if self.sub:
             try:
-                self._call(*self.sub, f'<Unsubscribe xmlns="{WSNT}"/>', MANAGER + "UnsubscribeRequest", timeout=2)
+                self._call(*self.sub, f'<Unsubscribe xmlns="{WSNT}"/>', MANAGER + "UnsubscribeRequest",
+                           timeout=2, abortable=False)
             except Exception:
                 pass  # it expires by itself
             self.sub = None
