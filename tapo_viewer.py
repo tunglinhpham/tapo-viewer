@@ -17,11 +17,15 @@ One RTSP connection per camera (PyAV / FFmpeg) supplies:
 import base64
 import ctypes
 import ctypes.wintypes as wt
+import io
 import json
 import logging
 import os
+import queue
 import re
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -29,11 +33,11 @@ from datetime import datetime
 from fractions import Fraction
 from pathlib import Path
 from tkinter import messagebox, ttk
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import av
 import av.video.reformatter
-import cv2
+from PIL import ImageTk
 
 from motion_alerts import MotionListener, Notifier
 
@@ -59,10 +63,13 @@ AUDIO_RATE = 16000  # live playback and recording sample rate (mono)
 LOG_FILE = DATA_DIR / "tapo_viewer.log"
 log = logging.getLogger("tapo_viewer")
 
+_CRED_URL_RE = re.compile(r"((?:rtsps?|https?)://)[^/\s'\"<>]+@", re.IGNORECASE)
+_NON_WIN_WARNED = False
+
 
 def redact(text: str) -> str:
     """Hide credentials in URLs like rtsp://user:pass@host."""
-    return re.sub(r"(rtsp://)[^/\s'\"]*@", r"\1***@", str(text))
+    return _CRED_URL_RE.sub(r"\1***@", str(text))
 
 
 class _RedactingFormatter(logging.Formatter):
@@ -70,8 +77,17 @@ class _RedactingFormatter(logging.Formatter):
         return redact(super().format(record))
 
 
+def _ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+
 def setup_logging():
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(DATA_DIR)
     from logging.handlers import RotatingFileHandler
     h = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8")
     h.setFormatter(_RedactingFormatter("%(asctime)s %(levelname)s %(threadName)s: %(message)s"))
@@ -82,6 +98,9 @@ def setup_logging():
 # --------------------------------------------------------------------------
 # Password protection with Windows DPAPI (tied to your Windows user account)
 # --------------------------------------------------------------------------
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+
 class _DataBlob(ctypes.Structure):
     _fields_ = [("cbData", wt.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
 
@@ -92,21 +111,48 @@ def _blob(data: bytes) -> _DataBlob:
 
 
 def _dpapi(data: bytes, encrypt: bool) -> bytes:
-    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    crypt32 = ctypes.WinDLL("crypt32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    if encrypt:
+        fn = crypt32.CryptProtectData
+        fn.argtypes = [ctypes.POINTER(_DataBlob), wt.LPCWSTR, ctypes.POINTER(_DataBlob),
+                       wt.LPVOID, wt.LPVOID, wt.DWORD, ctypes.POINTER(_DataBlob)]
+    else:
+        fn = crypt32.CryptUnprotectData
+        fn.argtypes = [ctypes.POINTER(_DataBlob), ctypes.POINTER(wt.LPWSTR), ctypes.POINTER(_DataBlob),
+                       wt.LPVOID, wt.LPVOID, wt.DWORD, ctypes.POINTER(_DataBlob)]
+    fn.restype = wt.BOOL
+    kernel32.LocalFree.argtypes = [wt.HLOCAL]
+    kernel32.LocalFree.restype = wt.HLOCAL
+
     inp, out = _blob(data), _DataBlob()
-    fn = crypt32.CryptProtectData if encrypt else crypt32.CryptUnprotectData
-    if not fn(ctypes.byref(inp), None, None, None, None, 0, ctypes.byref(out)):
-        raise OSError("DPAPI call failed")
     try:
-        return ctypes.string_at(out.pbData, out.cbData)
+        if not fn(ctypes.byref(inp), None, None, None, None, _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(out)):
+            err = ctypes.get_last_error()
+            raise OSError(f"DPAPI call failed (Windows error {err})")
+        try:
+            return ctypes.string_at(out.pbData, out.cbData)
+        finally:
+            if not encrypt and out.pbData and out.cbData:
+                ctypes.memset(out.pbData, 0, out.cbData)
+            if out.pbData:
+                kernel32.LocalFree(out.pbData)
     finally:
-        kernel32.LocalFree(out.pbData)
+        if encrypt and inp.pbData and inp.cbData:
+            ctypes.memset(inp.pbData, 0, inp.cbData)
 
 
 def protect(text: str) -> str:
+    global _NON_WIN_WARNED
+    if not text:
+        return ""
     if sys.platform != "win32":
-        return base64.b64encode(text.encode()).decode()
-    return base64.b64encode(_dpapi(text.encode("utf-8"), True)).decode()
+        if not _NON_WIN_WARNED:
+            _NON_WIN_WARNED = True
+            log.warning("Non-Windows platform: credentials in %s are not DPAPI-encrypted; "
+                        "restricting file permissions to owner only.", CONFIG_FILE)
+        return base64.b64encode(text.encode("utf-8")).decode("ascii")
+    return base64.b64encode(_dpapi(text.encode("utf-8"), True)).decode("ascii")
 
 
 def unprotect(token: str) -> str:
@@ -114,7 +160,7 @@ def unprotect(token: str) -> str:
         return ""
     raw = base64.b64decode(token)
     if sys.platform != "win32":
-        return raw.decode()
+        return raw.decode("utf-8")
     return _dpapi(raw, False).decode("utf-8")
 
 
@@ -125,23 +171,87 @@ def load_cameras() -> list[dict]:
     if not CONFIG_FILE.exists():
         return []
     try:
-        cams = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-        for c in cams:
-            c["password"] = unprotect(c.pop("password_enc", ""))
-        return cams
-    except Exception as e:  # corrupt file or password from another Windows user
+        raw_cams = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw_cams, list):
+            raise ValueError("cameras.json must contain a list")
+    except Exception as e:
         messagebox.showwarning(APP_NAME, f"Could not read saved cameras:\n{e}")
         return []
 
+    cams = []
+    failed = []
+    needs_migration = False
+    for idx, c in enumerate(raw_cams):
+        if not isinstance(c, dict):
+            continue
+        cam = dict(c)
+        name = cam.get("name") or cam.get("ip") or f"Camera #{idx + 1}"
+        try:
+            cam["password"] = unprotect(cam.pop("password_enc", ""))
+        except Exception as e:
+            log.warning("Could not decrypt password for %s: %s", name, e)
+            cam["password"] = ""
+            failed.append(name)
+        if "custom_url_enc" in cam:
+            try:
+                cam["custom_url"] = unprotect(cam.pop("custom_url_enc", ""))
+            except Exception as e:
+                log.warning("Could not decrypt custom URL for %s: %s", name, e)
+                cam["custom_url"] = ""
+                if name not in failed:
+                    failed.append(name)
+        elif cam.get("custom_url"):
+            # Legacy plaintext custom_url: migrate to encrypted storage.
+            needs_migration = True
+        cams.append(cam)
+
+    if failed:
+        messagebox.showwarning(
+            APP_NAME,
+            "Could not decrypt saved credentials for:\n"
+            + "\n".join(f"• {n}" for n in failed)
+            + "\n\nOther cameras were loaded normally. Edit the affected camera(s) to re-enter credentials.",
+        )
+    if needs_migration and not failed:
+        try:
+            save_cameras(cams)
+        except Exception:
+            log.exception("Could not migrate legacy custom_url to encrypted storage")
+    return cams
+
 
 def save_cameras(cams: list[dict]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    _ensure_private_dir(DATA_DIR)
     out = []
     for c in cams:
-        d = {k: v for k, v in c.items() if k != "password"}
+        d = {k: v for k, v in c.items() if k not in ("password", "custom_url")}
         d["password_enc"] = protect(c.get("password", ""))
+        if c.get("custom_url"):
+            d["custom_url_enc"] = protect(c["custom_url"])
         out.append(d)
-    CONFIG_FILE.write_text(json.dumps(out, indent=2), encoding="utf-8")
+    payload = json.dumps(out, indent=2)
+    fd, tmp = tempfile.mkstemp(dir=DATA_DIR, prefix="cameras_", suffix=".tmp")
+    try:
+        if sys.platform != "win32":
+            os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, CONFIG_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _format_host(host: str) -> str:
+    host = host.strip()
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
 
 
 def rtsp_url(cam: dict) -> str:
@@ -151,7 +261,7 @@ def rtsp_url(cam: dict) -> str:
     pw = quote(cam.get("password", ""), safe="")
     port = cam.get("port") or 554
     stream = "stream1" if cam.get("quality", "HD") == "HD" else "stream2"
-    return f"rtsp://{user}:{pw}@{cam['ip']}:{port}/{stream}"
+    return f"rtsp://{user}:{pw}@{_format_host(cam['ip'])}:{port}/{stream}"
 
 
 def open_stream(url: str):
@@ -159,7 +269,18 @@ def open_stream(url: str):
 
 
 def safe_name(text: str) -> str:
-    return "".join(ch if ch.isalnum() else "_" for ch in text) or "camera"
+    cleaned = "".join(ch if ch.isalnum() else "_" for ch in text)[:64]
+    return cleaned or "camera"
+
+
+def _unique_path(directory: Path, stem: str, ext: str) -> Path:
+    """Return a non-colliding path like stem.ext, stem_1.ext, ..."""
+    path = directory / f"{stem}.{ext}"
+    n = 1
+    while path.exists():
+        path = directory / f"{stem}_{n}.{ext}"
+        n += 1
+    return path
 
 
 # --------------------------------------------------------------------------
@@ -192,9 +313,22 @@ class AudioPlayer:
         self._buf = bytearray()
         self._lock = threading.Lock()
         self._primed = False
+        self._active = False
+        self._silence = bytes(AUDIO_RATE * 2 // 10)  # preallocated 100 ms silence buffer
         self.stream = sd.RawOutputStream(samplerate=AUDIO_RATE, channels=1, dtype="int16",
                                          callback=self._callback, latency="low")
-        self.stream.start()
+
+    def set_active(self, on: bool):
+        if on == self._active:
+            return
+        if on:
+            self.clear()
+            self.stream.start()
+            self._active = True
+        else:
+            self.stream.stop()
+            self._active = False
+            self.clear()
 
     def feed(self, pcm: bytes):
         with self._lock:
@@ -209,20 +343,25 @@ class AudioPlayer:
 
     def _callback(self, outdata, frames, time_info, status):
         need = frames * 2
+        if len(self._silence) < need:
+            self._silence = bytes(need)
         with self._lock:
             if not self._primed and len(self._buf) < self.PREBUFFER:
-                outdata[:] = bytes(need)
+                outdata[:] = self._silence[:need]
                 return
             self._primed = True
-            chunk = bytes(self._buf[:need])
-            del self._buf[:need]
-        if len(chunk) < need:  # underrun: wait for a new prebuffer
-            self._primed = False
-            chunk += bytes(need - len(chunk))
-        outdata[:] = chunk
+            avail = min(need, len(self._buf))
+            if avail:
+                outdata[:avail] = self._buf[:avail]
+                del self._buf[:avail]
+            if avail < need:  # underrun: wait for a new prebuffer
+                self._primed = False
+                outdata[avail:need] = self._silence[:need - avail]
 
     def close(self):
-        self.stream.stop()
+        if self._active:
+            self.stream.stop()
+            self._active = False
         self.stream.close()
 
 
@@ -233,7 +372,12 @@ class AudioPlayer:
 class Recorder:
     def __init__(self, path: Path, in_video, in_audio):
         self.path = path
-        self.out = av.open(str(path), "w", format="mp4")
+        # Fragmented MP4 writes moof/mdat fragments per keyframe so recordings remain
+        # playable up to the last keyframe even if power fails or the app crashes.
+        self.out = av.open(
+            str(path), "w", format="mp4",
+            options={"movflags": "frag_keyframe+empty_moov+default_base_moof"},
+        )
         self.vout = self.out.add_stream_from_template(in_video)
         self.aout = None
         if in_audio is not None:
@@ -367,18 +511,23 @@ class StreamWorker(threading.Thread):
         self.has_audio = None      # unknown until connected
         self.audio_on = False      # set by the UI
         self.want_record = False   # set by the UI
+        self.visible = True        # False when minimized or another tile is focused
+        self.want_alerts = False   # True when motion alerts need fresh snapshots
         self.recorder: Recorder | None = None
-        self.rec_started = 0.0
+        self.rec_started = 0.0     # time.monotonic() when current recording began
         self.last_error = ""
 
     # ---- recording control (called inside the thread) ----
     def _sync_recorder(self, v, a):
         if self.want_record and self.recorder is None:
             RECORD_DIR.mkdir(parents=True, exist_ok=True)
-            path = RECORD_DIR / f"{safe_name(self.cam['name'])}_{datetime.now():%Y%m%d_%H%M%S}.mp4"
+            stem = f"{safe_name(self.cam['name'])}_{datetime.now():%Y%m%d_%H%M%S}"
+            path = _unique_path(RECORD_DIR, stem, "mp4")
             try:
-                self.recorder = Recorder(path, v, a)
-                self.rec_started = time.time()
+                rec = Recorder(path, v, a)
+                # Set rec_started before exposing recorder to the UI thread.
+                self.rec_started = time.monotonic()
+                self.recorder = rec
                 self.app.post_status(f"Recording {self.cam['name']} → {path}")
             except Exception as e:
                 self.want_record = False
@@ -432,12 +581,15 @@ class StreamWorker(threading.Thread):
                     raise RuntimeError("no video stream")
                 v = container.streams.video[0]
                 v.thread_type = "AUTO"
+                v.thread_count = 2  # avoid spawning N*cpu_count threads across camera grids
                 a = container.streams.audio[0] if container.streams.audio else None
                 self.has_audio = a is not None
-                play_resampler = av.AudioResampler(format="s16", layout="mono", rate=AUDIO_RATE)
+                play_resampler = None
+                current_skip = "DEFAULT"
+                need_keyframe = False
                 backoff = 2
                 self.status = "Live"
-                frames, t0 = 0, time.time()
+                frames, t0 = 0, time.monotonic()
 
                 for pkt in container.demux(*(s for s in (v, a) if s is not None)):
                     arrival = time.monotonic()
@@ -447,22 +599,50 @@ class StreamWorker(threading.Thread):
                     rec = self.recorder
 
                     if pkt.stream is v:
-                        for fr in self._decode(pkt):
-                            with self._lock:
-                                self._frame = fr
-                            frames += 1
-                        if (dt := time.time() - t0) >= 1.0:
-                            self.fps, frames, t0 = frames / dt, 0, time.time()
+                        if self.visible:
+                            if current_skip != "DEFAULT":
+                                v.codec_context.skip_frame = "DEFAULT"
+                                current_skip = "DEFAULT"
+                            if need_keyframe:
+                                if pkt.is_keyframe:
+                                    need_keyframe = False
+                                else:
+                                    if rec:
+                                        self._record_safely(rec.video_packet, pkt, arrival)
+                                    continue
+                            for fr in self._decode(pkt):
+                                with self._lock:
+                                    self._frame = fr
+                                frames += 1
+                            if (dt := arrival - t0) >= 1.0:
+                                self.fps, frames, t0 = frames / dt, 0, arrival
+                        elif self.want_alerts:
+                            if current_skip != "NONKEY":
+                                v.codec_context.skip_frame = "NONKEY"
+                                current_skip = "NONKEY"
+                            if pkt.is_keyframe:
+                                for fr in self._decode(pkt):
+                                    with self._lock:
+                                        self._frame = fr
+                        else:
+                            need_keyframe = True
+                            self.fps = 0.0
                         if rec:
                             self._record_safely(rec.video_packet, pkt, arrival)
                     else:
-                        for fr in self._decode(pkt):
-                            player = self.app.audio_player
-                            if self.audio_on and player:
-                                for r in play_resampler.resample(fr):
-                                    player.feed(r.to_ndarray().tobytes())
-                            if rec:
-                                self._record_safely(rec.audio_frame, fr)
+                        player = self.app.audio_player
+                        want_audio = self.audio_on and player is not None
+                        if want_audio or rec:
+                            for fr in self._decode(pkt):
+                                if want_audio:
+                                    if play_resampler is None:
+                                        play_resampler = av.AudioResampler(
+                                            format="s16", layout="mono", rate=AUDIO_RATE
+                                        )
+                                    for r in play_resampler.resample(fr):
+                                        player.feed(bytes(r.planes[0])[:r.samples * 2])
+                                if rec:
+                                    self._record_safely(rec.audio_frame, fr)
                 if not self._halt.is_set():
                     self.status = "Stream ended – reconnecting"
             except Exception as e:
@@ -503,11 +683,20 @@ class CameraTile(tk.Frame):
         self.cam, self.app = cam, app
         self.worker = StreamWorker(cam, app)
         self.worker.start()
-        self._photo = None
+        self._photo: ImageTk.PhotoImage | None = None
+        self._photo_size = (0, 0)
+        self._last_frame = None
+        self._last_size = (0, 0)
+        self._last_label = (None, None)
+        self._last_btn_state = None
+        self._last_canvas_text = None
+        self._showing_image = False
         self._reformatter = av.video.reformatter.VideoReformatter()
 
         self.canvas = tk.Canvas(self, bg="black", highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
+        self._img_id = self.canvas.create_image(0, 0, anchor="center", state="hidden")
+        self._txt_id = self.canvas.create_text(0, 0, text="", fill="#888", font=("Segoe UI", 11))
 
         bar = tk.Frame(self, bg=BAR_BG)
         bar.pack(fill="x")
@@ -547,6 +736,7 @@ class CameraTile(tk.Frame):
         if self.alerting:
             self.listener.stop()
             self.listener = None
+            self.worker.want_alerts = False
         elif not self._start_alerts():
             return
         self.cam["alerts"] = self.alerting  # remembered for the next start
@@ -556,6 +746,7 @@ class CameraTile(tk.Frame):
     def _start_alerts(self) -> bool:
         if not self.app.ensure_notifier():
             return False
+        self.worker.want_alerts = True
         self.listener = MotionListener(self.cam, self._on_motion, self._on_alert_health)
         self.listener.start()
         return True
@@ -565,11 +756,12 @@ class CameraTile(tk.Frame):
         try:
             frame = self.worker.latest() if self.worker.status == "Live" else None
             if frame is not None:
-                img = frame.to_ndarray(format="bgr24")
-                h, w = img.shape[:2]
-                ok, buf = cv2.imencode(".jpg", cv2.resize(img, (728, round(h * 728 / w)), interpolation=cv2.INTER_AREA))
-                if ok:
-                    image = self.app.notifier.save_image(safe_name(name), buf.tobytes())
+                tw = 728
+                th = max(2, round(frame.height * tw / frame.width)) & ~1
+                pil_img = frame.reformat(width=tw, height=th, format="rgb24").to_image()
+                buf = io.BytesIO()
+                pil_img.save(buf, format="JPEG", quality=85)
+                image = self.app.notifier.save_image(safe_name(name), buf.getvalue())
         except Exception:  # never lose the alert because of its picture
             log.exception("%s: no picture for the motion alert", name)
         self.app.notify(f"Motion: {name}", f"Movement detected at {datetime.now():%H:%M:%S}", image)
@@ -583,11 +775,17 @@ class CameraTile(tk.Frame):
                             "You won't be told about movement until this is fixed. Still trying to reconnect.")
 
     def update_buttons(self):
-        if not self.alerting:
+        alert_state = None if not self.alerting else self.listener.state
+        state = (alert_state, self.recording, self.worker.has_audio, self.worker.audio_on)
+        if state == self._last_btn_state:
+            return
+        self._last_btn_state = state
+
+        if alert_state is None:
             self.alert_btn.config(text="🔕 Alerts", bg="#2d2d2d")
-        elif self.listener.state == "ok":
+        elif alert_state == "ok":
             self.alert_btn.config(text="🔔 Alerts on", bg="#1f6f3f")
-        elif self.listener.state == "connecting":
+        elif alert_state == "connecting":
             self.alert_btn.config(text="🔔 Connecting…", bg="#8a6d1a")
         else:
             self.alert_btn.config(text="⚠ Alerts not working", bg="#b3261e")
@@ -624,39 +822,70 @@ class CameraTile(tk.Frame):
         status = self.worker.status
         if status == "Live":
             status = f"Live  {self.worker.fps:4.1f} fps"
-        if self.worker.recorder is not None:
-            secs = int(time.time() - self.worker.rec_started)
+        rec_active = self.worker.recorder is not None
+        if rec_active:
+            secs = max(0, int(time.monotonic() - self.worker.rec_started))
             status += f"   ● REC {secs // 3600:d}:{secs // 60 % 60:02d}:{secs % 60:02d}"
-        self.label.config(text=f"  {self.cam['name']}   ·   {status}",
-                          fg="#ff6b6b" if self.worker.recorder is not None else BAR_FG)
+        label_state = (f"  {self.cam['name']}   ·   {status}", "#ff6b6b" if rec_active else BAR_FG)
+        if label_state != self._last_label:
+            self.label.config(text=label_state[0], fg=label_state[1])
+            self._last_label = label_state
         self.update_buttons()
 
         if frame is None or w < 10 or h < 10:
-            self.canvas.delete("all")
-            self.canvas.create_text(w // 2, h // 2, text=self.worker.status, fill="#888",
-                                    font=("Segoe UI", 11))
+            if self._showing_image:
+                self.canvas.itemconfigure(self._img_id, state="hidden")
+                self.canvas.itemconfigure(self._txt_id, state="normal")
+                self._showing_image = False
+            if (w, h) != self._last_size:
+                self.canvas.coords(self._txt_id, w // 2, h // 2)
+                self._last_size = (w, h)
+            if self.worker.status != self._last_canvas_text:
+                self.canvas.itemconfigure(self._txt_id, text=self.worker.status)
+                self._last_canvas_text = self.worker.status
+            return
+
+        if frame is self._last_frame and (w, h) == self._last_size and self._showing_image:
             return
 
         scale = min(w / frame.width, h / frame.height)
         nw, nh = max(2, int(frame.width * scale)) & ~1, max(2, int(frame.height * scale)) & ~1
-        rgb = self._reformatter.reformat(frame, width=nw, height=nh, format="rgb24").to_ndarray()
-        # Tk understands PPM natively, so no Pillow dependency is needed.
-        header = f"P6 {nw} {nh} 255 ".encode()
-        self._photo = tk.PhotoImage(data=header + rgb.tobytes(), format="PPM")
-        self.canvas.delete("all")
-        self.canvas.create_image(w // 2, h // 2, image=self._photo)
+        pil_img = self._reformatter.reformat(frame, width=nw, height=nh, format="rgb24").to_image()
+        if self._photo is None or self._photo_size != (nw, nh):
+            self._photo = ImageTk.PhotoImage(pil_img)
+            self._photo_size = (nw, nh)
+            self.canvas.itemconfigure(self._img_id, image=self._photo)
+        else:
+            self._photo.paste(pil_img)
+        if (w, h) != self._last_size or not self._showing_image:
+            self.canvas.coords(self._img_id, w // 2, h // 2)
+        if not self._showing_image:
+            self.canvas.itemconfigure(self._txt_id, state="hidden")
+            self.canvas.itemconfigure(self._img_id, state="normal")
+            self._showing_image = True
+        self._last_frame = frame
+        self._last_size = (w, h)
 
-    def snapshot(self):
+    def snapshot(self, quiet: bool = False):
         frame = self.worker.latest()
         if frame is None:
-            messagebox.showinfo(APP_NAME, "No frame available yet.")
+            if not quiet:
+                messagebox.showinfo(APP_NAME, "No frame available yet.")
             return
-        SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
-        path = SNAPSHOT_DIR / f"{safe_name(self.cam['name'])}_{datetime.now():%Y%m%d_%H%M%S}.jpg"
-        ok, buf = cv2.imencode(".jpg", frame.to_ndarray(format="bgr24"))
-        if ok:
-            path.write_bytes(buf.tobytes())
-            self.app.set_status(f"Snapshot saved: {path}")
+        cam_name = self.cam["name"]
+
+        def _save():
+            try:
+                SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+                stem = f"{safe_name(cam_name)}_{datetime.now():%Y%m%d_%H%M%S}"
+                path = _unique_path(SNAPSHOT_DIR, stem, "jpg")
+                frame.to_image().save(path, format="JPEG", quality=92)
+                self.app.post_status(f"Snapshot saved: {path}")
+            except Exception as e:
+                log.exception("%s: snapshot failed", cam_name)
+                self.app.post_status(f"Snapshot failed ({cam_name}): {e}")
+
+        threading.Thread(target=_save, daemon=True, name=f"snapshot-{safe_name(cam_name)}").start()
 
     def close(self):
         self.worker.stop()
@@ -675,6 +904,7 @@ class CameraDialog(tk.Toplevel):
         self.resizable(False, False)
         self.transient(master)
         self.result = None
+        self._testing = False
         cam = cam or {}
 
         self.vars = {
@@ -722,7 +952,8 @@ class CameraDialog(tk.Toplevel):
         r += 1
         b = ttk.Frame(f)
         b.grid(row=r, column=0, columnspan=2, sticky="e", pady=(8, 0))
-        ttk.Button(b, text="Test", command=self._test).pack(side="left", padx=4)
+        self._test_btn = ttk.Button(b, text="Test", command=self._test)
+        self._test_btn.pack(side="left", padx=4)
         ttk.Button(b, text="Cancel", command=self.destroy).pack(side="left", padx=4)
         ttk.Button(b, text="Save", command=self._save).pack(side="left", padx=4)
 
@@ -737,32 +968,68 @@ class CameraDialog(tk.Toplevel):
         if not d["custom_url"] and not d["ip"]:
             messagebox.showerror(APP_NAME, "Enter the camera IP (or a custom RTSP URL).", parent=self)
             return None
+        if d["custom_url"]:
+            if any(ch in d["custom_url"] for ch in "\r\n\x00"):
+                messagebox.showerror(APP_NAME, "Custom URL contains invalid characters.", parent=self)
+                return None
+            u = urlparse(d["custom_url"])
+            if u.scheme.lower() not in ("rtsp", "rtsps") or not u.hostname:
+                messagebox.showerror(APP_NAME, "Custom URL must start with rtsp:// or rtsps:// and include a host.",
+                                     parent=self)
+                return None
+        elif any(ch.isspace() or ch in "/@\r\n\x00" for ch in d["ip"]):
+            messagebox.showerror(APP_NAME, "Camera IP/hostname contains invalid characters.", parent=self)
+            return None
         try:
-            d["port"] = int(d["port"] or 554)
+            port = int(d["port"] or 554)
         except ValueError:
             messagebox.showerror(APP_NAME, "Port must be a number.", parent=self)
             return None
+        if not 1 <= port <= 65535:
+            messagebox.showerror(APP_NAME, "Port must be between 1 and 65535.", parent=self)
+            return None
+        d["port"] = port
         d["name"] = d["name"] or d["ip"] or "Camera"
         return d
 
     def _test(self):
+        if self._testing:
+            return
         d = self._collect()
         if not d:
             return
+        self._testing = True
+        self._test_btn.config(state="disabled", text="Testing…")
         self.config(cursor="watch")
-        self.update()
-        info, err = None, ""
-        try:
-            with open_stream(rtsp_url(d)) as c:
-                v = c.streams.video[0]
-                next(c.decode(v))
-                info = f"{v.codec_context.name.upper()} {v.codec_context.width}×{v.codec_context.height}"
-                if c.streams.audio:
-                    info += f", audio: {c.streams.audio[0].codec_context.name}"
-                else:
-                    info += ", no audio"
-        except Exception as e:
-            err = redact(e)
+        url = rtsp_url(d)
+
+        def _probe():
+            info, err = None, ""
+            try:
+                with open_stream(url) as c:
+                    if not c.streams.video:
+                        raise RuntimeError("no video stream")
+                    v = c.streams.video[0]
+                    next(c.decode(v))
+                    info = f"{v.codec_context.name.upper()} {v.codec_context.width}×{v.codec_context.height}"
+                    if c.streams.audio:
+                        info += f", audio: {c.streams.audio[0].codec_context.name}"
+                    else:
+                        info += ", no audio"
+            except Exception as e:
+                err = redact(e)
+            try:
+                self.after(0, self._finish_test, info, err)
+            except tk.TclError:
+                pass
+
+        threading.Thread(target=_probe, daemon=True, name="camera-test").start()
+
+    def _finish_test(self, info: str | None, err: str):
+        self._testing = False
+        if not self.winfo_exists():
+            return
+        self._test_btn.config(state="normal", text="Test")
         self.config(cursor="")
         if info:
             messagebox.showinfo(APP_NAME, f"Connected successfully!\n\n{info}", parent=self)
@@ -787,7 +1054,8 @@ class CameraDialog(tk.Toplevel):
 # Main window
 # --------------------------------------------------------------------------
 class TapoViewerApp(tk.Tk):
-    REFRESH_MS = 40  # ~25 fps UI refresh
+    REFRESH_MS = 40          # ~25 fps UI refresh
+    MINIMIZED_MS = 250       # reduced polling while minimized
 
     def __init__(self):
         super().__init__()
@@ -800,7 +1068,9 @@ class TapoViewerApp(tk.Tk):
         self.tiles: list[CameraTile] = []
         self.focused: CameraTile | None = None
         self.audio_player: AudioPlayer | None = None
-        self._pending_status = None
+        self._status_queue: queue.SimpleQueue[str] = queue.SimpleQueue()
+        self._placeholder: tk.Label | None = None
+        self._last_any_rec: bool | None = None
         self._keep_awake = None  # None, or why the PC is kept awake
         self.notifier: Notifier | None = None
         self._show_window = False  # set when a notification is clicked
@@ -833,15 +1103,29 @@ class TapoViewerApp(tk.Tk):
             self.after(300, self.add_camera)
 
     # ---- layout ----
+    def _show_placeholder(self):
+        if self._placeholder is None:
+            self._placeholder = tk.Label(
+                self.grid_frame,
+                text="No cameras yet.\nClick “＋ Add camera” to get started.",
+                bg="#111", fg="#888", font=("Segoe UI", 14),
+            )
+            self._placeholder.place(relx=.5, rely=.5, anchor="c")
+
+    def _clear_placeholder(self):
+        if self._placeholder is not None:
+            self._placeholder.destroy()
+            self._placeholder = None
+
     def rebuild(self):
         self._stop_tiles(wait=True)
         self.focused = None
+        self._clear_placeholder()
         for w in self.grid_frame.winfo_children():
             w.destroy()
 
         if not self.cameras:
-            tk.Label(self.grid_frame, text="No cameras yet.\nClick “＋ Add camera” to get started.",
-                     bg="#111", fg="#888", font=("Segoe UI", 14)).place(relx=.5, rely=.5, anchor="c")
+            self._show_placeholder()
             self.set_status("")
             return
 
@@ -849,20 +1133,25 @@ class TapoViewerApp(tk.Tk):
         self._layout()
         self.set_status(f"{len(self.tiles)} camera(s)")
 
-    def _stop_tiles(self, wait: bool):
-        workers = [t.worker for t in self.tiles]
-        listeners = [t.listener for t in self.tiles if t.listener]
-        for t in self.tiles:
+    def _stop_tile_list(self, tiles: list[CameraTile], wait: bool):
+        workers = [t.worker for t in tiles]
+        listeners = [t.listener for t in tiles if t.listener]
+        had_audio = any(t.worker.audio_on for t in tiles)
+        for t in tiles:
             t.close()
-        self.tiles = []
-        if wait:  # give recorders time to finalize their MP4 files
+        if wait:  # give recorders time to finalize their MP4 files (shared deadline)
+            w_deadline = time.monotonic() + 6
             for w in workers:
-                w.join(timeout=6)
-            deadline = time.monotonic() + 3  # let the listeners unsubscribe from the cameras
+                w.join(timeout=max(0, w_deadline - time.monotonic()))
+            l_deadline = time.monotonic() + 3  # let the listeners unsubscribe from the cameras
             for li in listeners:
-                li.join(timeout=max(0, deadline - time.monotonic()))
-        if self.audio_player:
-            self.audio_player.clear()
+                li.join(timeout=max(0, l_deadline - time.monotonic()))
+        if had_audio and self.audio_player:
+            self.audio_player.set_active(False)
+
+    def _stop_tiles(self, wait: bool):
+        tiles, self.tiles = self.tiles, []
+        self._stop_tile_list(tiles, wait=wait)
 
     def _layout(self):
         for t in self.tiles:
@@ -873,6 +1162,8 @@ class TapoViewerApp(tk.Tk):
 
         shown = [self.focused] if self.focused else self.tiles
         n = len(shown)
+        if n == 0:
+            return
         cols = max(1, int(n ** 0.5 + 0.999))
         rows = (n + cols - 1) // cols
         for i, t in enumerate(shown):
@@ -896,14 +1187,20 @@ class TapoViewerApp(tk.Tk):
             self.toggle_focus(self.focused)
 
     def _tick(self):
-        visible = [self.focused] if self.focused else self.tiles
+        minimized = (self.state() == "iconic")
+        visible = [] if minimized else ([self.focused] if self.focused else self.tiles)
+        vis_set = set(visible)
+        for t in self.tiles:
+            t.worker.visible = t in vis_set
         for t in visible:
             try:
                 t.refresh()
             except tk.TclError:
                 pass
         any_rec = any(t.recording for t in self.tiles)
-        self.rec_all_btn.config(text="⏹ Stop all recording" if any_rec else "⏺ Record all")
+        if any_rec != self._last_any_rec:
+            self.rec_all_btn.config(text="⏹ Stop all recording" if any_rec else "⏺ Record all")
+            self._last_any_rec = any_rec
         reason = " and ".join(w for w, on in (("recording", any_rec),
                                               ("motion alerts", any(t.alerting for t in self.tiles))) if on) or None
         if reason != self._keep_awake:
@@ -911,10 +1208,15 @@ class TapoViewerApp(tk.Tk):
         if self._show_window:
             self._show_window = False
             self._bring_to_front()
-        if self._pending_status is not None:
-            self.set_status(self._pending_status)
-            self._pending_status = None
-        self.after(self.REFRESH_MS, self._tick)
+        latest_status = None
+        while True:
+            try:
+                latest_status = self._status_queue.get_nowait()
+            except queue.Empty:
+                break
+        if latest_status is not None:
+            self.set_status(latest_status)
+        self.after(self.MINIMIZED_MS if minimized else self.REFRESH_MS, self._tick)
 
     # ---- audio ----
     def toggle_audio(self, tile):
@@ -932,6 +1234,7 @@ class TapoViewerApp(tk.Tk):
             t.worker.audio_on = False
         self.audio_player.clear()
         tile.worker.audio_on = turn_on
+        self.audio_player.set_active(turn_on)
         for t in self.tiles:
             t.update_buttons()
 
@@ -977,7 +1280,12 @@ class TapoViewerApp(tk.Tk):
 
     def open_recordings(self):
         RECORD_DIR.mkdir(parents=True, exist_ok=True)
-        os.startfile(RECORD_DIR)
+        if sys.platform == "win32":
+            os.startfile(RECORD_DIR)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(RECORD_DIR)])
+        else:
+            subprocess.Popen(["xdg-open", str(RECORD_DIR)])
 
     # ---- cameras ----
     def add_camera(self):
@@ -985,32 +1293,56 @@ class TapoViewerApp(tk.Tk):
         if d:
             self.cameras.append(d)
             save_cameras(self.cameras)
-            self.rebuild()
+            self._clear_placeholder()
+            tile = CameraTile(self.grid_frame, d, self)
+            self.tiles.append(tile)
+            self._layout()
+            self.set_status(f"{len(self.tiles)} camera(s)")
 
     def edit_camera(self, cam):
         d = CameraDialog(self, cam).result
         if d:
-            self.cameras[self.cameras.index(cam)] = {**cam, **d}  # keep settings not in the dialog
+            idx = self.cameras.index(cam)
+            updated = {**cam, **d}  # keep settings not in the dialog
+            self.cameras[idx] = updated
             save_cameras(self.cameras)
-            self.rebuild()
+            old_tile = self.tiles[idx]
+            was_focused = self.focused is old_tile
+            self._stop_tile_list([old_tile], wait=True)
+            new_tile = CameraTile(self.grid_frame, updated, self)
+            self.tiles[idx] = new_tile
+            if was_focused:
+                self.focused = new_tile
+            self._layout()
 
     def remove_camera(self, cam):
         if messagebox.askyesno(APP_NAME, f"Remove “{cam['name']}”?"):
-            self.cameras.remove(cam)
+            idx = self.cameras.index(cam)
+            self.cameras.pop(idx)
             save_cameras(self.cameras)
-            self.rebuild()
+            tile = self.tiles.pop(idx)
+            if self.focused is tile:
+                self.focused = None
+            self._stop_tile_list([tile], wait=True)
+            if not self.tiles:
+                self._show_placeholder()
+                self.set_status("")
+            else:
+                self._layout()
+                self.set_status(f"{len(self.tiles)} camera(s)")
 
     def snapshot_all(self):
         for t in self.tiles:
-            t.snapshot()
+            t.snapshot(quiet=True)
 
     def set_status(self, text):
-        self.status.config(text=text)
+        self.status.config(text=redact(text))
 
     def post_status(self, text):
         """Thread-safe status update (picked up by the UI timer)."""
-        log.info(text)
-        self._pending_status = text
+        safe_text = redact(text)
+        log.info(safe_text)
+        self._status_queue.put(safe_text)
 
     def _update_keep_awake(self, reason: str | None):
         ok = set_keep_awake(bool(reason))
@@ -1021,6 +1353,7 @@ class TapoViewerApp(tk.Tk):
                              if ok else "Warning: could not stop the PC from sleeping")
         else:
             log.info("Automatic sleep allowed again")
+
     def on_close(self):
         if any(t.recording for t in self.tiles):
             self.set_status("Finishing recordings…")
@@ -1030,6 +1363,8 @@ class TapoViewerApp(tk.Tk):
             self._update_keep_awake(None)
         if self.audio_player:
             self.audio_player.close()
+        if self.notifier:
+            self.notifier.close()
         self.destroy()
 
 

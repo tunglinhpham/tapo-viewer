@@ -8,7 +8,7 @@ A Windows desktop app for watching TP-Link Tapo cameras live over RTSP on your l
 3. Find the camera's IP address under **Settings → Device Info**. Giving it a fixed (DHCP-reserved) IP in your router is a good idea.
 
 ## 2. Run
-Double-click **Run Tapo Viewer.bat**. The first run installs the dependencies (PyAV, OpenCV, sounddevice, winrt) into `.venv`.
+Double-click **Run Tapo Viewer.bat**. The first run installs the dependencies (PyAV, Pillow, sounddevice, winrt) into `.venv`.
 
 Click **＋ Add camera** and enter the name, IP, and camera account details, then click **Test** and **Save**.
 
@@ -31,11 +31,12 @@ Click **＋ Add camera** and enter the name, IP, and camera account details, the
 - HD (`stream1`) or SD (`stream2`). Use SD for lots of cameras or slow Wi-Fi.
 - Custom RTSP URL field, so other RTSP cameras work too
 - Snapshots save to `Pictures\TapoViewer`
-- Cameras are saved in `%APPDATA%\TapoViewer\cameras.json`. Passwords are encrypted with Windows DPAPI, so only your Windows account can read them.
+- Cameras are saved in `%APPDATA%\TapoViewer\cameras.json`. Passwords and custom RTSP URLs are encrypted with Windows DPAPI, so only your Windows account can read them.
 
 ## Notes
 - Your PC must be on the same network as the camera. Viewing over the internet isn't supported because Tapo's cloud stream isn't public.
+- Tapo's local RTSP and ONVIF services run unencrypted over the LAN, so use this app only on a trusted private network.
 - Some battery-powered Tapo models (C400/C420/C425, for example) don't support RTSP.
 - Sound needs the camera's microphone turned on in the Tapo app. If a camera's stream has no audio, its button shows **No audio**.
-- Close the app normally (the window's X) while recording so the MP4 files are finished properly.
+- Recordings use fragmented MP4 so footage up to the last keyframe remains playable after an unexpected crash, though closing the app normally (the window's X) is still recommended.
 - Problems are logged to `%APPDATA%\TapoViewer\tapo_viewer.log`.

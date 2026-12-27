@@ -64,26 +64,69 @@ def parse_motion(root) -> list[bool]:
     return out
 
 
+def _format_host(host: str) -> str:
+    host = host.strip()
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _validate_token(value: str, name: str, forbid: str = "") -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() or ch in forbid for ch in value):
+        raise OnvifError(f"invalid {name}")
+    return value
+
+
 class OnvifEvents:
     """Minimal ONVIF pull-point client."""
 
-    LIFETIME = 120  # seconds; renewed long before it runs out
+    LIFETIME = 120                 # seconds; renewed long before it runs out
+    MAX_RESPONSE_BYTES = 512 * 1024  # cap XML response size against memory exhaustion
 
     def __init__(self, cam: dict):
-        self.host, self.user, self.password = cam.get("ip", ""), cam.get("username", ""), cam.get("password", "")
+        self.host, self.user, self.password = cam.get("ip", "").strip(), cam.get("username", ""), cam.get("password", "")
         if cam.get("custom_url"):
             u = urlparse(cam["custom_url"])
-            if u.scheme.lower() != "rtsp" or not u.hostname:
+            if u.scheme.lower() not in ("rtsp", "rtsps") or not u.hostname:
                 raise OnvifError("this camera has no network address")
             self.host = u.hostname
             if u.username:
                 self.user, self.password = unquote(u.username), unquote(u.password or "")
+        if not self.host:
+            raise OnvifError("this camera has no network address")
+        _validate_token(self.host, "camera host", forbid="/@")
         self.port = int(cam.get("onvif_port") or 2020)
+        if not 1 <= self.port <= 65535:
+            raise OnvifError("invalid ONVIF port")
         self.clock = timedelta(0)  # camera clock minus PC clock
         self.sub = None
+        self._sock_lock = threading.Lock()
+        self._sock: socket.socket | None = None
+
+    def abort(self):
+        """Interrupt any in-flight blocking socket operation immediately."""
+        with self._sock_lock:
+            sock = self._sock
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     def _call(self, port, path, body, action, auth=True, timeout=8):
-        url = f"http://{self.host}:{port}{path}"
+        if not isinstance(port, int) or not 1 <= port <= 65535:
+            raise OnvifError("invalid ONVIF port")
+        if not path or not path.startswith("/"):
+            raise OnvifError("invalid ONVIF path")
+        _validate_token(path, "ONVIF path")
+        _validate_token(action, "SOAP action", forbid='"')
+
+        host_hdr = _format_host(self.host)
+        url = f"http://{host_hdr}:{port}{path}"
         head = ""
         if auth:
             nonce = os.urandom(16)
@@ -94,19 +137,29 @@ class OnvifEvents:
                     f'<w:Password Type="{DIGEST}">{base64.b64encode(digest).decode()}</w:Password>'
                     f'<w:Nonce>{base64.b64encode(nonce).decode()}</w:Nonce>'
                     f'<u:Created>{created}</u:Created></w:UsernameToken></w:Security>')
-        head += f"<a:Action>{action}</a:Action><a:To>{escape(url)}</a:To>"
+        head += f"<a:Action>{escape(action)}</a:Action><a:To>{escape(url)}</a:To>"
         data = ('<?xml version="1.0" encoding="UTF-8"?>'
                 '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
                 f'xmlns:a="http://www.w3.org/2005/08/addressing"><s:Header>{head}</s:Header>'
                 f'<s:Body>{body}</s:Body></s:Envelope>').encode()
-        request = (f"POST {path} HTTP/1.1\r\nHost: {self.host}:{port}\r\n"
+        request = (f"POST {path} HTTP/1.1\r\nHost: {host_hdr}:{port}\r\n"
                    f'Content-Type: application/soap+xml; charset=utf-8; action="{action}"\r\n'
                    f"Content-Length: {len(data)}\r\nConnection: close\r\n\r\n").encode() + data
         with socket.create_connection((self.host, port), timeout) as c:
-            c.sendall(request)
-            reply = http.client.HTTPResponse(c, method="POST")
-            reply.begin()
-            status, text = reply.status, reply.read()
+            with self._sock_lock:
+                self._sock = c
+            try:
+                c.sendall(request)
+                reply = http.client.HTTPResponse(c, method="POST")
+                reply.begin()
+                status = reply.status
+                text = reply.read(self.MAX_RESPONSE_BYTES + 1)
+            finally:
+                with self._sock_lock:
+                    if self._sock is c:
+                        self._sock = None
+        if len(text) > self.MAX_RESPONSE_BYTES:
+            raise OnvifError("ONVIF response exceeded maximum size")
         try:
             root = ET.fromstring(text)
         except ET.ParseError:
@@ -123,8 +176,21 @@ class OnvifEvents:
     @staticmethod
     def _port_path(address):
         # Keep only port and path: always talk to the address the user entered.
-        u = urlparse((address or "").strip())
-        return u.port or 80, (u.path or "/") + (f"?{u.query}" if u.query else "")
+        raw = (address or "").strip()
+        if any(ord(ch) < 32 or ord(ch) == 127 or ch.isspace() for ch in raw):
+            raise OnvifError("invalid ONVIF endpoint address")
+        u = urlparse(raw)
+        try:
+            port = u.port or 80
+        except ValueError:
+            raise OnvifError("invalid ONVIF endpoint port") from None
+        if not 1 <= port <= 65535:
+            raise OnvifError("invalid ONVIF endpoint port")
+        path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+        if not path.startswith("/"):
+            path = "/" + path
+        _validate_token(path, "ONVIF endpoint path")
+        return port, path
 
     def subscribe(self):
         self.sub = None
@@ -133,13 +199,18 @@ class OnvifEvents:
                           DEV + "/GetSystemDateAndTime", auth=False)
         utc = _find(root, "UTCDateTime")
         if utc is not None:  # logins are rejected if the clocks differ
-            f = [int(_find(utc, n).text) for n in ("Year", "Month", "Day", "Hour", "Minute", "Second")]
-            self.clock = datetime(*f, tzinfo=timezone.utc) - datetime.now(timezone.utc)
+            parts = [_find(utc, n) for n in ("Year", "Month", "Day", "Hour", "Minute", "Second")]
+            if all(p is not None and p.text for p in parts):
+                try:
+                    f = [int(p.text.strip()) for p in parts]
+                    self.clock = datetime(*f, tzinfo=timezone.utc) - datetime.now(timezone.utc)
+                except ValueError:
+                    log.debug("Ignoring malformed ONVIF UTCDateTime from %s", self.host)
         root = self._call(self.port, dev, f'<GetCapabilities xmlns="{DEV}"><Category>All</Category></GetCapabilities>',
                           DEV + "/GetCapabilities")
         events = _find(root, "Events")
         xaddr = _find(events, "XAddr") if events is not None else None
-        if xaddr is None:
+        if xaddr is None or not (xaddr.text or "").strip():
             raise OnvifError("this camera doesn't offer motion events")
         port, path = self._port_path(xaddr.text)
         root = self._call(port, path,
@@ -148,7 +219,7 @@ class OnvifEvents:
                           EVT + "/EventPortType/CreatePullPointSubscriptionRequest")
         ref = _find(root, "SubscriptionReference")
         address = _find(ref, "Address") if ref is not None else None
-        if address is None:
+        if address is None or not (address.text or "").strip():
             raise OnvifError("the camera didn't accept the subscription")
         self.sub = self._port_path(address.text)
 
@@ -189,6 +260,8 @@ class MotionListener(threading.Thread):
         self.cam, self.on_motion, self.on_health = cam, on_motion, on_health
         self.state = "connecting"  # connecting / ok / problem
         self._halt = threading.Event()
+        self._client_lock = threading.Lock()
+        self._client: OnvifEvents | None = None
         self._last_alert = None
         self._last_ok = time.monotonic()
         self._warned = False
@@ -201,6 +274,8 @@ class MotionListener(threading.Thread):
             self._notify(self.on_health, True, "")
 
     def _failed(self, error):
+        if self._halt.is_set():
+            return
         self.state = "problem"
         log.warning("%s: motion alerts: %s", self.cam.get("name"), error)
         if not self._warned and time.monotonic() - self._last_ok >= self.LOST_AFTER:
@@ -226,6 +301,8 @@ class MotionListener(threading.Thread):
             client = None
             try:
                 client = OnvifEvents(self.cam)
+                with self._client_lock:
+                    self._client = client
                 client.subscribe()
                 self._ok()
                 log.info("%s: listening for motion", self.cam.get("name"))
@@ -245,12 +322,18 @@ class MotionListener(threading.Thread):
             except Exception as e:
                 self._failed(e)
             finally:
+                with self._client_lock:
+                    self._client = None
                 if client:
                     client.unsubscribe()
             self._halt.wait(self.RETRY)
 
     def stop(self):
         self._halt.set()
+        with self._client_lock:
+            client = self._client
+        if client is not None:
+            client.abort()
 
 
 # --------------------------------------------------------------------------
@@ -268,6 +351,8 @@ class Notifier:
         if sys.platform != "win32":
             raise RuntimeError("notifications need Windows")
         self.image_dir, self.on_click = image_dir, on_click
+        self._img_lock = threading.Lock()
+        self._closed = False
         self._live = []  # keep references, or clicks on older notifications are lost
         self._thread = ThreadPoolExecutor(1, "notifications",
                                           initializer=lambda: ctypes.windll.ole32.CoInitializeEx(None, 0))
@@ -285,7 +370,6 @@ class Notifier:
         self._xml, self._toast, self._setting = XmlDocument, ToastNotification, NotificationSetting
         self._notifier = ToastNotificationManager.create_toast_notifier_with_id(self.APP_ID)
 
-
     def blocked(self) -> bool:
         """True if notifications are switched off in Windows Settings."""
         try:
@@ -293,17 +377,29 @@ class Notifier:
         except Exception:
             return False  # unknown until the first notification has been shown
 
+    @staticmethod
+    def _safe_mtime(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return 0.0
+
     def save_image(self, name: str, jpeg: bytes) -> Path:
-        self.image_dir.mkdir(parents=True, exist_ok=True)
-        path = self.image_dir / f"motion_{name}_{datetime.now():%Y%m%d_%H%M%S_%f}.jpg"
-        path.write_bytes(jpeg)
-        old = sorted(self.image_dir.glob("motion_*.jpg"), key=lambda p: p.stat().st_mtime)[:-self.KEEP_IMAGES]
-        for p in old:
-            p.unlink(missing_ok=True)
-        return path
+        with self._img_lock:
+            self.image_dir.mkdir(parents=True, exist_ok=True)
+            path = self.image_dir / f"motion_{datetime.now():%Y%m%d_%H%M%S_%f}_{name}.jpg"
+            path.write_bytes(jpeg)
+            files = list(self.image_dir.glob("motion_*.jpg"))
+            if len(files) > self.KEEP_IMAGES:
+                old = sorted(files, key=self._safe_mtime)[:-self.KEEP_IMAGES]
+                for p in old:
+                    p.unlink(missing_ok=True)
+            return path
 
     def show(self, title: str, text: str, image: Path | None = None):
         """Callable from any thread; raises if Windows refuses."""
+        if self._closed:
+            return
         self._do(self._show, title, text, image)
 
     def _show(self, title, text, image):
@@ -317,3 +413,13 @@ class Notifier:
         toast.add_failed(lambda _, e: log.error("Windows rejected a notification: %s", e.error_code))
         self._notifier.show(toast)
         self._live = (self._live + [toast])[-20:]
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._thread.submit(ctypes.windll.ole32.CoUninitialize).result(timeout=2)
+        except Exception:
+            pass
+        self._thread.shutdown(wait=False)
